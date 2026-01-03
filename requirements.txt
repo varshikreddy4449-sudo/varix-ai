@@ -1,0 +1,36 @@
+# VARIX Desktop Assistant - Python Dependencies
+
+# Web Framework
+fastapi==0.104.1
+uvicorn[standard]==0.24.0
+pydantic==2.5.0
+
+# Speech Recognition
+SpeechRecognition==3.10.0
+vosk==0.3.44
+# Note: pyaudio may require additional setup on Windows
+# If installation fails, try: pip install pipwin && pipwin install pyaudio
+# Or use pre-built wheel: pip install pyaudio
+pyaudio==0.2.14
+
+# Text-to-Speech
+pyttsx3==2.90
+
+# GUI / Image handling
+Pillow==10.4.0
+
+# HTTP Requests
+requests==2.31.0
+
+# Environment Variables
+python-dotenv==1.0.0
+
+# Audio Processing
+pydub==0.25.1
+
+# Natural Language Time Parsing
+dateparser==1.2.0
+
+# FastAPI File Upload Support
+python-multipart==0.0.6
+

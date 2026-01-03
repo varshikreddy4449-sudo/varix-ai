@@ -1,0 +1,107 @@
+# .gitignore — Python desktop AI assistant
+# Keeps virtualenvs, caches, build artifacts, node modules,
+# audio files, ML models, IDE settings, and other large files out of Git.
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Environment files (keep .env.example in repo)
+.env
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+pip-wheel-metadata/
+
+# Node
+node_modules/
+
+# IDEs and editors
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+
+# Testing, coverage, and tooling cache
+.pytest_cache/
+.mypy_cache/
+.cache/
+coverage.xml
+.coverage
+htmlcov/
+
+# Logs
+*.log
+
+# Jupyter
+.ipynb_checkpoints
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Audio files (often large; ignored)
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.aac
+*.ogg
+
+# Common ML model files and large binary artifacts
+*.pt
+*.pth
+*.ckpt
+*.h5
+*.hdf5
+*.onnx
+*.pb
+*.tflite
+*.tfl
+*.npz
+*.npy
+*.bin
+*.dat
+
+# Archives and large packages
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.gz
+*.rar
+*.7z
+
+# Model and dataset directories (project-specific; keep small curated data files)
+models/
+model_weights/
+saved_model/
+saved_models/
+vosk-model*/
+audio/
+datasets/
+
+# Optional: ignore system-installed package dirs created by some tools
+eggs/
+*.egg
+
+# Keep small project data (like JSON config) under version control —
+# if you have a data/ folder with large assets, add a more specific ignore.
+# Local databases & memory
+data/*.db
+data/*.json
+
+# Installers
+*.exe
+
+# Local test reports
+test_report.txt
