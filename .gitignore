@@ -105,3 +105,8 @@ data/*.json
 
 # Local test reports
 test_report.txt
+
+# Backend output files (temporary)
+backend/output/*.txt
+backend/output/*.wav
+backend/uploads/*

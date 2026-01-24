@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from utils.rule_response import integrate_rule_suggestion
 from utils.rule_feedback import capture_rule_feedback, detect_feedback_from_input
 from utils.ollama_phrasing import phrase_response
+from utils.safety_filters import get_safety_filter
 
 class DoctorMode:
     """
@@ -21,6 +22,7 @@ class DoctorMode:
     
     def __init__(self):
         self.last_suggestion_rule_id = None  # Track last suggested rule for feedback
+        self.safety_filter = get_safety_filter()
     
     def process(self, user_input: str) -> str:
         """
@@ -69,6 +71,10 @@ class DoctorMode:
         for symptom, response in responses.items():
             if symptom in text_lower:
                 base_response = self._safe_response(response)
+                # Apply safety filter
+                base_response, is_safe = self.safety_filter.validate_medical_response(base_response, user_input)
+                if not is_safe:
+                    return base_response  # Return blocked response
                 # Subtly add rule suggestion if available (optional, doesn't override intent)
                 if self.last_suggestion_rule_id is None:
                     final_response, rule_id = integrate_rule_suggestion(base_response, weight_threshold=0.3)
@@ -83,6 +89,10 @@ class DoctorMode:
         
         # Default medical response with optional rule suggestion
         base_response = self._safe_response("Describe your symptoms, and I'll provide general guidance. Remember, I'm not a substitute for professional medical advice.")
+        # Apply safety filter
+        base_response, is_safe = self.safety_filter.validate_medical_response(base_response, user_input)
+        if not is_safe:
+            return base_response  # Return blocked response
         if self.last_suggestion_rule_id is None:
             final_response, rule_id = integrate_rule_suggestion(base_response, weight_threshold=0.3)
             if rule_id:

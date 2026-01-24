@@ -3,7 +3,7 @@ VARIX Backend Server - FastAPI Application
 Multi-mode AI Assistant with Intent Detection
 """
 
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi import FastAPI, HTTPException, UploadFile, File, Request, Depends
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -11,6 +11,8 @@ from pydantic import BaseModel
 import sys
 import os
 from pathlib import Path
+from typing import Optional
+from datetime import datetime
 
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -19,7 +21,11 @@ from assistant_manager import AssistantManager
 from mode_detector import detect_mode
 from voice_output import get_tts_manager
 from voice_input import transcribe_audio_file
+from utils.security import SecurityValidator, SecurityMiddleware
+from utils.logging_system import get_logger, ErrorCategory, log_security_event
+from utils.session_manager import get_session_manager, set_request_context, get_request_context
 import tempfile
+import uuid
 
 # Initialize FastAPI app
 app = FastAPI(
@@ -40,6 +46,9 @@ app.add_middleware(
 # Initialize managers
 assistant_manager = AssistantManager()
 tts_manager = get_tts_manager()  # Use global TTS instance
+security_validator = SecurityValidator()
+logger = get_logger("backend")
+session_manager = get_session_manager()
 
 # Initialize and start reminder manager (SQLite-based)
 from core.reminder_manager import get_reminder_manager
@@ -102,14 +111,13 @@ frontend_dir = Path(__file__).parent.parent / "frontend"
 
 # API Endpoints
 
-@app.get("/")
-async def root():
-    """Root endpoint - API information (frontend disabled for testing)"""
+@app.get("/api/info")
+async def api_info_endpoint():
+    """API information endpoint (separate from root to allow frontend serving)"""
     return {
         "service": "VARIX Backend API",
         "version": "1.0.0",
         "status": "running",
-        "note": "Frontend disabled - testing backend features only",
         "endpoints": {
             "/api/process": "Process user input",
             "/api/detect-mode": "Detect user intent mode",
@@ -134,36 +142,66 @@ async def api_info():
             "/api/detect-mode": "Detect user intent mode",
             "/api/voice": "Process voice input",
             "/api/status": "Get system status",
-            "/health": "Health check"
+            "/api/reminders": "Get all reminders",
+            "/api/reminders/due": "Get due reminders",
+            "/health": "Health check",
+            "/docs": "Interactive API documentation"
         }
     }
 
 @app.post("/api/detect-mode", response_model=ModeDetectionResponse)
-async def detect_user_mode(input_data: UserInput):
+async def detect_user_mode(input_data: UserInput, request: Request):
     """
     Detect the appropriate mode for user input
     
     Layer 1: Keyword-based detection (fast)
     Layer 2: LLM-based detection (fallback, accurate)
     """
+    # Set request context
+    context = get_request_context()
+    set_request_context(**context)
+    
     try:
-        mode_result = detect_mode(input_data.text)
+        # Validate and sanitize input
+        is_valid, error_msg = security_validator.validate_text(input_data.text)
+        if not is_valid:
+            log_security_event("invalid_input", f"Mode detection: {error_msg}", **context)
+            raise HTTPException(status_code=400, detail=error_msg)
+        
+        sanitized_text = security_validator.sanitize_text(input_data.text)
+        mode_result = detect_mode(sanitized_text)
+        
+        logger.info(f"Mode detected: {mode_result['mode']} (confidence: {mode_result['confidence']})", **context)
+        
         return ModeDetectionResponse(
             mode=mode_result["mode"],
             confidence=mode_result["confidence"]
         )
+    except HTTPException:
+        raise
     except Exception as e:
-        print(f"Mode detection error: {e}")
-        raise HTTPException(status_code=500, detail=f"Mode detection failed: {str(e)}")
+        logger.error(
+            "Mode detection error",
+            error_category=ErrorCategory.SYSTEM,
+            exc_info=e,
+            **context
+        )
+        raise HTTPException(status_code=500, detail="Mode detection failed")
 
 @app.post("/api/process", response_model=AssistantResponse)
-async def process_user_input(input_data: UserInput):
+async def process_user_input(input_data: UserInput, request: Request):
     """
     Main endpoint: Detect mode → Route to handler → Generate response → Speak
     """
+    # Set request context
+    context = get_request_context()
+    set_request_context(**context)
+    
     try:
-        # Input validation
-        if not input_data.text or not input_data.text.strip():
+        # Input validation and sanitization
+        is_valid, error_msg = security_validator.validate_text(input_data.text)
+        if not is_valid:
+            log_security_event("invalid_input", f"Process request: {error_msg}", **context)
             return AssistantResponse(
                 response_text="Please provide a valid input.",
                 mode="general",
@@ -171,20 +209,29 @@ async def process_user_input(input_data: UserInput):
                 audio_file=None
             )
         
+        sanitized_text = security_validator.sanitize_text(input_data.text)
+        
         # Step 1: Detect mode
-        mode_result = detect_mode(input_data.text)
+        mode_result = detect_mode(sanitized_text)
         mode = mode_result["mode"]
         confidence = mode_result["confidence"]
         
+        logger.info(f"Processing request in {mode} mode", **context)
+        
         # Step 2: Route to appropriate mode handler
-        response_text = assistant_manager.handle_request(input_data.text, mode)
+        response_text = assistant_manager.handle_request(sanitized_text, mode)
         
         # Step 3: Generate speech (non-blocking, queue-based)
         audio_file = None
         try:
             tts_manager.speak(response_text, mode)
         except Exception as tts_error:
-            print(f"[WARNING] TTS error (non-critical): {tts_error}")
+            logger.warning(
+                "TTS error (non-critical)",
+                error_category=ErrorCategory.VOICE,
+                exc_info=tts_error,
+                **context
+            )
             # Continue without TTS - response still returned
         
         return AssistantResponse(
@@ -195,12 +242,15 @@ async def process_user_input(input_data: UserInput):
         )
     
     except Exception as e:
-        print(f"Processing error: {e}")
-        import traceback
-        traceback.print_exc()
+        logger.error(
+            "Processing error",
+            error_category=ErrorCategory.SYSTEM,
+            exc_info=e,
+            **context
+        )
         # Return friendly error instead of raising exception
         return AssistantResponse(
-            response_text=f"I encountered an issue processing that. Please try again or rephrase your request.",
+            response_text="I encountered an issue processing that. Please try again or rephrase your request.",
             mode="general",
             confidence=0.0,
             audio_file=None
@@ -232,13 +282,43 @@ async def stop_speech():
 
 
 @app.post("/api/voice", response_model=AssistantResponse)
-async def process_voice_upload(file: UploadFile = File(...)):
+async def process_voice_upload(file: UploadFile = File(...), request: Request = None):
     """Accept an uploaded audio file (wav) and transcribe it, then process like text input"""
+    # Set request context
+    context = get_request_context()
+    set_request_context(**context)
+    
     try:
-        # Save uploaded file to a temp file
-        suffix = Path(file.filename).suffix or ".wav"
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        # Validate filename
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="Filename required")
+        
+        sanitized_filename = security_validator.sanitize_filename(file.filename)
+        
+        # Validate file extension
+        is_valid, error_msg = security_validator.validate_file_extension(sanitized_filename)
+        if not is_valid:
+            log_security_event("invalid_file_extension", error_msg, **context)
+            raise HTTPException(status_code=400, detail=error_msg)
+        
+        # Save uploaded file to a temp file with validated path
+        suffix = Path(sanitized_filename).suffix or ".wav"
+        temp_dir = Path(tempfile.gettempdir())
+        is_valid, error_msg, safe_path = security_validator.validate_path(
+            temp_dir / f"varix_upload_{uuid.uuid4()}{suffix}",
+            temp_dir,
+            must_exist=False
+        )
+        
+        if not is_valid:
+            log_security_event("path_validation_failed", error_msg, **context)
+            raise HTTPException(status_code=400, detail="Invalid file path")
+        
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix, dir=temp_dir) as tmp:
             content = await file.read()
+            # Limit file size (10MB max)
+            if len(content) > 10 * 1024 * 1024:
+                raise HTTPException(status_code=400, detail="File too large (max 10MB)")
             tmp.write(content)
             tmp_path = tmp.name
 
@@ -423,34 +503,118 @@ async def get_due_reminders():
 
 @app.get("/health")
 async def health_check():
-    """Health check endpoint"""
-    return {
+    """
+    Health check endpoint with system status
+    Production-ready health monitoring
+    """
+    health_status = {
         "status": "healthy",
         "service": "VARIX Backend",
-        "version": "1.0.0"
+        "version": "1.0.0",
+        "timestamp": datetime.now().isoformat(),
+        "components": {}
     }
+    
+    # Check TTS
+    try:
+        tts_status = "ok" if tts_manager.engine else "unavailable"
+        health_status["components"]["tts"] = tts_status
+    except Exception as e:
+        health_status["components"]["tts"] = f"error: {str(e)}"
+        health_status["status"] = "degraded"
+    
+    # Check database
+    try:
+        from utils.memory_db import get_memory_db
+        db = get_memory_db()
+        with db._get_connection() as conn:
+            conn.execute("SELECT 1")
+        health_status["components"]["database"] = "ok"
+    except Exception as e:
+        health_status["components"]["database"] = f"error: {str(e)}"
+        health_status["status"] = "unhealthy"
+    
+    # Check session manager
+    try:
+        session_count = len(session_manager.sessions)
+        health_status["components"]["sessions"] = f"ok ({session_count} active)"
+    except Exception as e:
+        health_status["components"]["sessions"] = f"error: {str(e)}"
+    
+    return health_status
 
 # Serve assets static files (for API responses that may reference assets)
 assets_dir = Path(__file__).parent.parent / "assets"
 if assets_dir.exists():
     app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
-# Serve frontend static files - DISABLED FOR TESTING
-# if frontend_dir.exists():
-#     app.mount("/frontend", StaticFiles(directory=str(frontend_dir)), name="frontend")
-#     # Serve frontend/index.html at /avatar route
-#     @app.get("/avatar")
-#     async def avatar_page():
-#         try:
-#             index_file = frontend_dir / "index.html"
-#             if index_file.exists():
-#                 return FileResponse(index_file)
-#             raise HTTPException(status_code=404, detail="Frontend not found")
-#         except HTTPException:
-#             raise
-#         except Exception as e:
-#             print(f"Error serving avatar page: {e}")
-#             raise HTTPException(status_code=500, detail=f"Error serving frontend: {str(e)}")
+# Serve frontend static files
+if frontend_dir.exists():
+    app.mount("/frontend", StaticFiles(directory=str(frontend_dir)), name="frontend")
+    
+    # Serve frontend/index.html at root route (must be defined after API routes)
+    @app.get("/", response_class=FileResponse)
+    async def root_page():
+        """Serve frontend at root - VARIX chat interface"""
+        try:
+            index_file = frontend_dir / "index.html"
+            if index_file.exists():
+                return FileResponse(index_file)
+            # Fallback to API info if frontend not found
+            return {
+                "service": "VARIX Backend API",
+                "version": "1.0.0",
+                "status": "running",
+                "note": "Frontend files not found. API endpoints available at /api/*",
+                "endpoints": {
+                    "/api/process": "Process user input",
+                    "/api/detect-mode": "Detect user intent mode",
+                    "/api/voice": "Process voice input",
+                    "/api/status": "Get system status",
+                    "/api/reminders": "Get all reminders",
+                    "/api/reminders/due": "Get due reminders",
+                    "/health": "Health check",
+                    "/docs": "Interactive API documentation"
+                }
+            }
+        except Exception as e:
+            logger.error("Error serving frontend page", error_category=ErrorCategory.SYSTEM, exc_info=e)
+            raise HTTPException(status_code=500, detail=f"Error serving frontend: {str(e)}")
+    
+    @app.get("/avatar", response_class=FileResponse)
+    async def avatar_page():
+        """Serve frontend avatar page (alias for root)"""
+        try:
+            index_file = frontend_dir / "index.html"
+            if index_file.exists():
+                return FileResponse(index_file)
+            raise HTTPException(status_code=404, detail="Frontend not found")
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error("Error serving avatar page", error_category=ErrorCategory.SYSTEM, exc_info=e)
+            raise HTTPException(status_code=500, detail=f"Error serving frontend: {str(e)}")
+else:
+    # Frontend not found - provide API info at root
+    @app.get("/")
+    async def root():
+        """Root endpoint - API information (frontend not available)"""
+        return {
+            "service": "VARIX Backend API",
+            "version": "1.0.0",
+            "status": "running",
+            "note": "Frontend directory not found. API endpoints available.",
+            "endpoints": {
+                "/api/process": "Process user input",
+                "/api/detect-mode": "Detect user intent mode",
+                "/api/voice": "Process voice input",
+                "/api/status": "Get system status",
+                "/api/reminders": "Get all reminders",
+                "/api/reminders/due": "Get due reminders",
+                "/health": "Health check",
+                "/docs": "Interactive API documentation"
+            }
+        }
 
 # Serve backend output directory for audio files
 output_dir = Path(__file__).parent / "output"

@@ -215,11 +215,15 @@ class VarixCore:
                 
                 recognized_text = self.stt_manager.listen()
                 
-                if not recognized_text:
-                    consecutive_failures = 0  # Reset on successful listen (even if empty)
-                    continue
-                
-                consecutive_failures = 0  # Reset on successful recognition
+                # Only reset failures on meaningful recognition
+                # Empty recognition is still a failure case
+                if recognized_text and recognized_text.strip():
+                    consecutive_failures = 0  # Reset on successful recognition
+                elif consecutive_failures > 0:
+                    # Don't reset to 0, but don't increment either for empty recognition
+                    # This allows recovery attempts while tracking persistent failures
+                    pass
+                # If consecutive_failures is 0 and we get empty, it stays 0 (first failure)
                 
                 print(f"Recognized: {recognized_text}")
                 

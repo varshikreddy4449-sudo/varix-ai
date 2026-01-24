@@ -3,6 +3,7 @@ VARIX Assistant Manager - Routes requests to appropriate mode handlers
 """
 
 import sys
+import threading
 from pathlib import Path
 
 # Add modes to path
@@ -49,6 +50,7 @@ class AssistantManager:
             raise RuntimeError("General mode initialization failed - VARIX cannot start without it")
         
         self.current_mode = "general"
+        self._mode_lock = threading.Lock()  # Thread-safe lock for current_mode
         self.voice_out = get_tts_manager()  # Use global TTS instance
         
         # Log initialization status
@@ -79,7 +81,10 @@ class AssistantManager:
                     print(f"WARNING: Unknown mode '{mode}'. Using 'general' mode.")
                 mode = "general"
             
-            self.current_mode = mode
+            # Thread-safe mode update
+            with self._mode_lock:
+                self.current_mode = mode
+            
             handler = self.modes[mode]
             
             # Frontend mode hint is passed but not used to override voice commands
@@ -95,8 +100,9 @@ class AssistantManager:
             return "I encountered an issue. Please try again."
     
     def get_current_mode(self) -> str:
-        """Get last used mode"""
-        return self.current_mode
+        """Get last used mode (thread-safe)"""
+        with self._mode_lock:
+            return self.current_mode
     
     def process(self, user_input: str) -> dict:
         """

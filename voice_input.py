@@ -9,6 +9,7 @@ import threading
 from typing import Optional
 import sys
 from pathlib import Path
+from utils.logging_system import get_logger, ErrorCategory
 
 # Helper function for Windows-safe printing
 def safe_print(text):
@@ -39,7 +40,11 @@ except ImportError:
 
 class STTManager:
     """
-    Manages speech-to-text conversion
+    Manages speech-to-text conversion with production features:
+    - Audio device auto-detection
+    - Mic disconnect handling
+    - Automatic recovery
+    - Performance monitoring
     Priority: Vosk (offline) → SpeechRecognition + Google API (online)
     """
     
@@ -48,6 +53,10 @@ class STTManager:
         self.model = None
         self.is_listening = False
         self.recognized_text = ""
+        self.logger = get_logger("stt_manager")
+        self.device_available = True
+        self.consecutive_failures = 0
+        self.max_consecutive_failures = 3
         
         # Try to initialize Vosk
         if VOSK_AVAILABLE:
@@ -113,11 +122,41 @@ class STTManager:
             # Initialize PyAudio with error handling
             try:
                 p = pyaudio.PyAudio()
+                # Auto-detect audio devices
+                device_count = p.get_device_count()
+                input_devices = []
+                for i in range(device_count):
+                    try:
+                        info = p.get_device_info_by_index(i)
+                        if info['maxInputChannels'] > 0:
+                            input_devices.append((i, info['name']))
+                    except:
+                        pass
+                
+                if not input_devices:
+                    self.logger.warning("No audio input devices detected", error_category=ErrorCategory.VOICE)
+                    self.device_available = False
+                    p.terminate()
+                    return None
+                
+                self.device_available = True
+                self.logger.info(f"Found {len(input_devices)} audio input device(s)")
+                
             except OSError as e:
-                safe_print(f"ERROR: No audio input device available: {e}")
+                self.logger.error(
+                    "No audio input device available",
+                    error_category=ErrorCategory.VOICE,
+                    exc_info=e
+                )
+                self.device_available = False
                 return None
             except Exception as e:
-                safe_print(f"ERROR: Failed to initialize PyAudio: {e}")
+                self.logger.error(
+                    "Failed to initialize PyAudio",
+                    error_category=ErrorCategory.VOICE,
+                    exc_info=e
+                )
+                self.device_available = False
                 return None
             
             # Open audio stream with error handling
@@ -130,11 +169,22 @@ class STTManager:
                     frames_per_buffer=4096
                 )
             except OSError as e:
-                safe_print(f"ERROR: Cannot open audio stream (device may be in use or unavailable): {e}")
+                self.logger.error(
+                    "Cannot open audio stream (device may be in use or unavailable)",
+                    error_category=ErrorCategory.VOICE,
+                    exc_info=e
+                )
+                self.device_available = False
+                self.consecutive_failures += 1
                 p.terminate()
                 return None
             except Exception as e:
-                safe_print(f"ERROR: Failed to open audio stream: {e}")
+                self.logger.error(
+                    "Failed to open audio stream",
+                    error_category=ErrorCategory.VOICE,
+                    exc_info=e
+                )
+                self.consecutive_failures += 1
                 p.terminate()
                 return None
             
@@ -162,10 +212,11 @@ class STTManager:
                     if result.get("text"):
                         text = result["text"]
                         self.recognized_text = text
+                        self.consecutive_failures = 0  # Reset on success
                         stream.stop_stream()
                         stream.close()
                         p.terminate()
-                        safe_print(f"[OK] Recognized: {text}")
+                        self.logger.info(f"Recognized: {text[:50]}...")
                         return text
             
             # Final result
@@ -178,13 +229,26 @@ class STTManager:
             
             if text:
                 self.recognized_text = text
-                safe_print(f"[OK] Recognized: {text}")
+                self.consecutive_failures = 0  # Reset on success
+                self.logger.info(f"Recognized: {text[:50]}...")
                 return text
+            
+            self.consecutive_failures += 1
+            if self.consecutive_failures >= self.max_consecutive_failures:
+                self.logger.warning(
+                    f"Multiple consecutive STT failures ({self.consecutive_failures})",
+                    error_category=ErrorCategory.VOICE
+                )
             
             return None
             
         except Exception as e:
-            safe_print(f"ERROR: Vosk listening error: {e}")
+            self.consecutive_failures += 1
+            self.logger.error(
+                "Vosk listening error",
+                error_category=ErrorCategory.VOICE,
+                exc_info=e
+            )
             return None
     
     def listen_google(self) -> Optional[str]:

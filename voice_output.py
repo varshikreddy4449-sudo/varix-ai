@@ -7,6 +7,7 @@ Includes queue-based speech to prevent overlapping
 import queue
 import threading
 from typing import Optional
+from utils.logging_system import get_logger, ErrorCategory
 
 try:
     import pyttsx3
@@ -41,20 +42,26 @@ VOICE_TONES = {
 
 class TTSManager:
     """
-    Manages text-to-speech conversion
-    Features:
-    - Queue-based speech (prevents overlap)
+    Manages text-to-speech conversion with production features:
+    - Bounded queue with backpressure
+    - Multi-worker processing
+    - Queue overflow protection
+    - Performance monitoring
     - Mode-specific voice tones
     - Graceful fallback if TTS fails
-    - Non-blocking speech in background thread
     """
 
-    def __init__(self):
+    def __init__(self, max_queue_size: int = 50, num_workers: int = 2):
         self.engine = None
-        self.speech_queue = queue.Queue(maxsize=50)
+        self.speech_queue = queue.Queue(maxsize=max_queue_size)
         self.is_speaking = False
         self.is_running = True
-        self.speech_thread = None
+        self.speech_threads = []
+        self.max_queue_size = max_queue_size
+        self.num_workers = num_workers
+        self.logger = get_logger("tts_manager")
+        self.queue_drops = 0  # Track queue overflow events
+        self._speaking_lock = threading.Lock()  # Thread-safe lock for is_speaking flag
         
         # Initialize TTS engine
         if TTS_AVAILABLE:
@@ -68,8 +75,8 @@ class TTSManager:
                 except UnicodeEncodeError:
                     print("pyttsx3 TTS initialized")
                 
-                # Start background speech thread
-                self._start_speech_thread()
+                # Start background speech workers
+                self._start_speech_workers()
             except Exception as e:
                 # Use ASCII-safe print for Windows compatibility
                 try:
@@ -84,9 +91,10 @@ class TTSManager:
             except UnicodeEncodeError:
                 print("WARNING: Text-to-speech unavailable")
     
-    def _start_speech_thread(self):
-        """Start background thread for queue processing"""
-        def speech_worker():
+    def _start_speech_workers(self):
+        """Start multiple background worker threads for queue processing"""
+        def speech_worker(worker_id: int):
+            """Worker thread for processing speech queue"""
             while self.is_running:
                 try:
                     text, mode = self.speech_queue.get(timeout=1)
@@ -96,14 +104,30 @@ class TTSManager:
                 except queue.Empty:
                     continue
                 except Exception as e:
-                    print(f"[WARNING] Speech queue error: {e}")
+                    self.logger.warning(
+                        f"Speech worker {worker_id} error",
+                        error_category=ErrorCategory.VOICE,
+                        exc_info=e
+                    )
         
         try:
-            self.speech_thread = threading.Thread(target=speech_worker, daemon=True)
-            self.speech_thread.start()
+            for i in range(self.num_workers):
+                worker = threading.Thread(
+                    target=speech_worker,
+                    args=(i,),
+                    daemon=True,
+                    name=f"TTSWorker-{i}"
+                )
+                worker.start()
+                self.speech_threads.append(worker)
+            self.logger.info(f"Started {self.num_workers} TTS worker threads")
         except Exception as e:
-            print(f"[WARNING] Failed to start speech thread: {e}")
-            # Continue without speech thread - TTS will be unavailable
+            self.logger.error(
+                "Failed to start speech workers",
+                error_category=ErrorCategory.VOICE,
+                exc_info=e
+            )
+            # Continue without workers - TTS will be unavailable
     
     def _set_voice_tone(self, mode: str):
         """Set voice properties based on mode"""
@@ -129,16 +153,25 @@ class TTSManager:
         if not self.engine or not text:
             return
         
-        try:
+        # Thread-safe flag update
+        with self._speaking_lock:
             self.is_speaking = True
+        
+        try:
             self._set_voice_tone(mode)
             self.engine.say(text)
             self.engine.runAndWait()
-            print(f"🔊 Spoke [{mode}]: {text[:50]}...")
+            self.logger.debug(f"Spoke [{mode}]: {text[:50]}...")
         except Exception as e:
-            print(f"⚠️  TTS error: {e} (text-only fallback)")
+            self.logger.warning(
+                "TTS error (text-only fallback)",
+                error_category=ErrorCategory.VOICE,
+                exc_info=e
+            )
         finally:
-            self.is_speaking = False
+            # Thread-safe flag update
+            with self._speaking_lock:
+                self.is_speaking = False
     
     def speak(self, text: str, mode: str = "general") -> bool:
         """
@@ -162,10 +195,28 @@ class TTSManager:
             self.speech_queue.put_nowait((text.strip(), mode))
             return True
         except queue.Full:
-            print("⚠️  Speech queue full, skipping")
+            self.queue_drops += 1
+            self.logger.warning(
+                f"Speech queue full (size: {self.speech_queue.qsize()}), dropping message",
+                error_category=ErrorCategory.VOICE
+            )
+            # Try to clear old items if queue is consistently full
+            if self.queue_drops % 10 == 0:
+                try:
+                    # Remove oldest item to make room
+                    self.speech_queue.get_nowait()
+                    self.speech_queue.put_nowait((text.strip(), mode))
+                    self.logger.info("Cleared queue backlog, queued new message")
+                    return True
+                except queue.Empty:
+                    pass
             return False
         except Exception as e:
-            print(f"❌ Queue error: {e}")
+            self.logger.error(
+                "Queue error",
+                error_category=ErrorCategory.VOICE,
+                exc_info=e
+            )
             return False
     
     def stop(self):
@@ -188,11 +239,19 @@ class TTSManager:
     def cleanup(self):
         """Clean up TTS resources"""
         self.is_running = False
-        if self.speech_thread:
+        
+        # Wait for all workers to finish
+        for thread in self.speech_threads:
             try:
-                self.speech_thread.join(timeout=2)
+                thread.join(timeout=2)
             except Exception:
                 pass
+        
+        # Wait for queue to drain
+        try:
+            self.speech_queue.join()
+        except Exception:
+            pass
         
         if self.engine:
             try:
@@ -200,7 +259,7 @@ class TTSManager:
             except Exception:
                 pass
         
-        print("✓ TTS cleaned up")
+        self.logger.info("TTS cleaned up")
 
 
 # Global TTS manager instance
